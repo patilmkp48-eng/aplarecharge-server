@@ -30,12 +30,23 @@
         </div>
         <div>
           <label class="text-xs text-slate-300 font-semibold">Password</label>
-          <input id="loginPass" type="password" value="admin123" class="w-full mt-1 px-4 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
+          <input id="loginPass" type="password" value="" placeholder="Admin पासवर्ड टाका" class="w-full mt-1 px-4 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white" />
         </div>
         <p id="loginErr" class="text-xs text-rose-400 hidden"></p>
         <button onclick="doAdminLogin()" class="w-full py-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 font-bold text-white transition">
           लॉगिन करा (Login)
         </button>
+        <div class="text-center space-y-2">
+          <button type="button" onclick="document.getElementById('forgotPassHelp').classList.toggle('hidden')" class="text-[11px] text-indigo-400 hover:underline font-semibold">
+            🔑 पासवर्ड विसरलात? (Forgot Password)
+          </button>
+          <div id="forgotPassHelp" class="hidden text-left p-3 rounded-lg bg-slate-900/90 border border-slate-700 text-[11px] text-slate-300 leading-relaxed">
+            पासवर्ड विसरल्यास तुमचा डेटा न घालवता रिसेट करण्यासाठी:<br/>
+            १) तुमच्या <b>Render Dashboard → Environment</b> मध्ये जा.<br/>
+            २) <b>ADMIN_RESET_PASSWORD</b> नावाने नवीन (किमान ६ अक्षरी) पासवर्ड सेव्ह करा.<br/>
+            ३) सर्व्हर रीस्टार्ट होताच नवीन पासवर्डने लॉगिन करा व नंतर तो Env पर्याय काढून टाका.
+          </div>
+        </div>
         <p class="text-[11px] text-slate-400 text-center">अधिकृत अ‍ॅडमिन लॉगिन आवश्यक आहे</p>
       </div>
     </div>
@@ -88,13 +99,6 @@
     </nav>
 
     <main class="max-w-7xl w-full mx-auto p-4 sm:p-6 flex-grow space-y-6">
-
-      <div id="defaultPassBanner" class="hidden p-4 rounded-xl bg-rose-950/70 border border-rose-500/50 text-rose-200 flex flex-wrap items-center justify-between gap-3">
-        <div class="text-xs">
-          <b class="text-rose-300 text-sm">⚠️ सुरक्षा सूचना (Security Alert):</b> तुम्ही अजूनही डिफॉल्ट अ‍ॅडमिन पासवर्ड वापरत आहात. कृपया ताबडतोब <b>API व कंट्रोल सेटिंग्ज</b> टॅबमधून नवीन मजबूत पासवर्ड सेट करा!
-        </div>
-        <button onclick="switchTab('settings'); setTimeout(() => document.getElementById('set_newPass')?.focus(), 100);" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">🔑 पासवर्ड बदला</button>
-      </div>
 
       <!-- TAB 1: DASHBOARD -->
       <section id="tab_dashboard" class="space-y-6">
@@ -1097,11 +1101,6 @@
 
     function renderDashboard(isSilentPoll = false) {
       const { stats, settings, commissions, operators, users, transactions, addMoneyRequests } = state;
-
-      const passBanner = document.getElementById('defaultPassBanner');
-      if (passBanner) {
-        passBanner.classList.toggle('hidden', !(settings.admin && settings.admin.mustChangePassword));
-      }
 
       // Mode badge
       const mb = document.getElementById('modeBadge');

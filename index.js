@@ -1897,9 +1897,36 @@ async function syncLocalWithRenderCloud() {
   } catch (_) {}
 }
 
+function applyEnvAdminPasswordReset() {
+  const resetPass = String(process.env.ADMIN_RESET_PASSWORD || '').trim();
+  if (!resetPass) return;
+  if (resetPass.length < 6) {
+    console.warn('⚠️ ADMIN_RESET_PASSWORD ignored: must be at least 6 characters.');
+    return;
+  }
+  const d = db();
+  if (!d.settings) d.settings = {};
+  if (!d.settings.admin) d.settings.admin = { username: 'admin', passwordHash: '', mustChangePassword: false };
+
+  const envDigest = crypto.createHash('sha256').update(resetPass).digest('hex');
+  if (d.settings.admin.appliedEnvResetDigest === envDigest) {
+    return;
+  }
+
+  d.settings.admin.passwordHash = hashPassword(resetPass);
+  d.settings.admin.mustChangePassword = false;
+  d.settings.admin.appliedEnvResetDigest = envDigest;
+  d.adminSessions = {};
+  adminLoginLockMap.clear();
+  save();
+  console.log('🔑 Admin password updated via ADMIN_RESET_PASSWORD env var. Remove it after logging in.');
+}
+
+applyEnvAdminPasswordReset();
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 AplaRecharge Server running on http://localhost:${PORT}`);
-  console.log(`🛠️  Admin Panel: http://localhost:${PORT}/admin (Default login: admin / admin123)`);
+  console.log(`🛠️  Admin Panel: http://localhost:${PORT}/admin`);
   syncLocalWithRenderCloud();
   setInterval(syncLocalWithRenderCloud, 5000);
 });
