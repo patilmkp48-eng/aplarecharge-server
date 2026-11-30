@@ -36,7 +36,7 @@
         <button onclick="doAdminLogin()" class="w-full py-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 font-bold text-white transition">
           लॉगिन करा (Login)
         </button>
-        <p class="text-[11px] text-slate-400 text-center">डिफॉल्ट लॉगिन: <b>admin</b> / <b>admin123</b></p>
+        <p class="text-[11px] text-slate-400 text-center">अधिकृत अ‍ॅडमिन लॉगिन आवश्यक आहे</p>
       </div>
     </div>
   </div>
@@ -88,6 +88,13 @@
     </nav>
 
     <main class="max-w-7xl w-full mx-auto p-4 sm:p-6 flex-grow space-y-6">
+
+      <div id="defaultPassBanner" class="hidden p-4 rounded-xl bg-rose-950/70 border border-rose-500/50 text-rose-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="text-xs">
+          <b class="text-rose-300 text-sm">⚠️ सुरक्षा सूचना (Security Alert):</b> तुम्ही अजूनही डिफॉल्ट अ‍ॅडमिन पासवर्ड वापरत आहात. कृपया ताबडतोब <b>API व कंट्रोल सेटिंग्ज</b> टॅबमधून नवीन मजबूत पासवर्ड सेट करा!
+        </div>
+        <button onclick="switchTab('settings'); setTimeout(() => document.getElementById('set_newPass')?.focus(), 100);" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">🔑 पासवर्ड बदला</button>
+      </div>
 
       <!-- TAB 1: DASHBOARD -->
       <section id="tab_dashboard" class="space-y-6">
@@ -555,6 +562,19 @@
     let state = null;
     let selectedUserPhone = null;
 
+    function esc(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escJs(val) {
+      return esc(String(val ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+    }
+
     async function apiCall(path, method = 'GET', body = null) {
       const opts = {
         method,
@@ -804,23 +824,23 @@
         return `
         <tr>
           <td class="py-2.5">
-            <div class="font-mono text-[11px] text-slate-300">${t.id}</div>
+            <div class="font-mono text-[11px] text-slate-300">${esc(t.id)}</div>
             <div class="text-[10px] text-slate-500">${new Date(t.createdAt).toLocaleString('mr-IN')}</div>
           </td>
           <td class="py-2.5">
-            <button onclick="openUserDetail('${t.userPhone}')" class="text-left group">
-              <div class="font-semibold text-white group-hover:text-indigo-300 underline decoration-dotted">${displayName}</div>
-              <div class="text-[11px] text-slate-400 font-mono">${t.userPhone}</div>
+            <button onclick="openUserDetail('${escJs(t.userPhone)}')" class="text-left group">
+              <div class="font-semibold text-white group-hover:text-indigo-300 underline decoration-dotted">${esc(displayName)}</div>
+              <div class="text-[11px] text-slate-400 font-mono">${esc(t.userPhone)}</div>
             </button>
           </td>
           <td class="py-2.5">
-            <div class="font-bold text-indigo-300">${t.operatorName}</div>
-            <div class="text-slate-300 font-mono">${t.number}</div>
+            <div class="font-bold text-indigo-300">${esc(t.operatorName)}</div>
+            <div class="text-slate-300 font-mono">${esc(t.number)}</div>
           </td>
-          <td class="py-2.5 font-extrabold text-white">₹${t.amount}</td>
+          <td class="py-2.5 font-extrabold text-white">₹${Number(t.amount || 0)}</td>
           <td class="py-2.5">
-            <div class="text-emerald-400">नफा: ₹${t.adminProfit || 0}</div>
-            <div class="text-[11px] text-amber-300">कॅशबॅक: ₹${t.cashback || 0}</div>
+            <div class="text-emerald-400">नफा: ₹${Number(t.adminProfit || 0)}</div>
+            <div class="text-[11px] text-amber-300">कॅशबॅक: ₹${Number(t.cashback || 0)}</div>
           </td>
           <td class="py-2.5">${statusBadge(t.status, isRefunded)}</td>
           <td class="py-2.5 space-x-1">${actionHtml}</td>
@@ -838,24 +858,24 @@
         return `
           <tr>
             <td class="py-2.5">
-              <div class="font-mono text-[11px] text-indigo-300 font-bold">${r.id}</div>
+              <div class="font-mono text-[11px] text-indigo-300 font-bold">${esc(r.id)}</div>
               <div class="text-[10px] text-slate-400">${new Date(r.createdAt).toLocaleString('mr-IN')}</div>
             </td>
             <td class="py-2.5">
-              <button onclick="openUserDetail('${r.userPhone}')" class="text-left group">
-                <div class="font-bold text-white group-hover:text-indigo-300 underline decoration-dotted">${displayName}</div>
-                <div class="text-[11px] text-slate-400 font-mono">${r.userPhone}</div>
+              <button onclick="openUserDetail('${escJs(r.userPhone)}')" class="text-left group">
+                <div class="font-bold text-white group-hover:text-indigo-300 underline decoration-dotted">${esc(displayName)}</div>
+                <div class="text-[11px] text-slate-400 font-mono">${esc(r.userPhone)}</div>
               </button>
             </td>
-            <td class="py-2.5 font-extrabold text-emerald-400 text-sm">+ ₹${r.amount}</td>
-            <td class="py-2.5 font-mono text-slate-200 text-[11px]">${r.utrNumber}</td>
+            <td class="py-2.5 font-extrabold text-emerald-400 text-sm">+ ₹${Number(r.amount || 0)}</td>
+            <td class="py-2.5 font-mono text-slate-200 text-[11px]">${esc(r.utrNumber)}</td>
             <td class="py-2.5 font-extrabold text-amber-300">${curBal}</td>
             <td class="py-2.5">${statusBadge(r.status)}</td>
             ${showActions ? `
               <td class="py-2.5 space-x-1">
                 ${r.status === 'pending' ? `
-                  <button onclick="addMoneyAction('${r.id}','approve')" class="px-2.5 py-1 rounded bg-emerald-600 text-white font-bold">Approve करा</button>
-                  <button onclick="addMoneyAction('${r.id}','reject')" class="px-2.5 py-1 rounded bg-rose-600 text-white font-bold">Reject</button>
+                  <button onclick="addMoneyAction('${escJs(r.id)}','approve')" class="px-2.5 py-1 rounded bg-emerald-600 text-white font-bold">Approve करा</button>
+                  <button onclick="addMoneyAction('${escJs(r.id)}','reject')" class="px-2.5 py-1 rounded bg-rose-600 text-white font-bold">Reject</button>
                 ` : '<span class="text-emerald-400 text-[11px] font-semibold">Auto-Verified</span>'}
               </td>
             ` : ''}
@@ -1041,11 +1061,11 @@
       document.getElementById('ud_addMoneyBody').innerHTML = userAdds.length ? userAdds.map(r => `
         <tr>
           <td class="py-2">
-            <div class="font-mono text-[11px] text-indigo-300 font-bold">${r.id}</div>
+            <div class="font-mono text-[11px] text-indigo-300 font-bold">${esc(r.id)}</div>
             <div class="text-[10px] text-slate-400">${new Date(r.createdAt).toLocaleString('mr-IN')}</div>
           </td>
-          <td class="py-2 font-extrabold text-emerald-400">+ ₹${r.amount}</td>
-          <td class="py-2 font-mono text-slate-200 text-[11px]">${r.utrNumber}</td>
+          <td class="py-2 font-extrabold text-emerald-400">+ ₹${Number(r.amount || 0)}</td>
+          <td class="py-2 font-mono text-slate-200 text-[11px]">${esc(r.utrNumber)}</td>
           <td class="py-2">${statusBadge(r.status)}</td>
         </tr>
       `).join('') : `<tr><td colspan="4" class="py-4 text-center text-slate-500">या कालावधीत (${rangeLabel('ud')}) ग्राहकाने कोणतेही पैसे वॉलेटमध्ये ॲड केलेले नाहीत</td></tr>`;
@@ -1055,18 +1075,18 @@
         return `
         <tr>
           <td class="py-2">
-            <div class="font-mono text-[11px] text-slate-300">${t.id}</div>
+            <div class="font-mono text-[11px] text-slate-300">${esc(t.id)}</div>
             <div class="text-[10px] text-slate-400">${new Date(t.createdAt).toLocaleString('mr-IN')}</div>
           </td>
           <td class="py-2">
-            <div class="font-bold ${isDebit ? 'text-amber-400' : 'text-indigo-300'}">${t.operatorName}</div>
-            <div class="font-mono text-slate-300 text-[11px]">${t.message || t.number}</div>
+            <div class="font-bold ${isDebit ? 'text-amber-400' : 'text-indigo-300'}">${esc(t.operatorName)}</div>
+            <div class="font-mono text-slate-300 text-[11px]">${esc(t.message || t.number)}</div>
           </td>
-          <td class="py-2 font-extrabold ${isDebit ? 'text-amber-400' : 'text-white'}">${isDebit ? '- ' : ''}₹${t.amount}</td>
+          <td class="py-2 font-extrabold ${isDebit ? 'text-amber-400' : 'text-white'}">${isDebit ? '- ' : ''}₹${Number(t.amount || 0)}</td>
           <td class="py-2">
             ${isDebit ? '<span class="text-xs text-amber-300">Admin वजावट</span>' : `
-            <div class="text-emerald-400">नफा: ₹${t.adminProfit || 0}</div>
-            <div class="text-[11px] text-amber-300">कॅशबॅक: ₹${t.cashback || 0}</div>
+            <div class="text-emerald-400">नफा: ₹${Number(t.adminProfit || 0)}</div>
+            <div class="text-[11px] text-amber-300">कॅशबॅक: ₹${Number(t.cashback || 0)}</div>
             `}
           </td>
           <td class="py-2">${isDebit ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300">Debited</span>' : statusBadge(t.status)}</td>
@@ -1077,6 +1097,11 @@
 
     function renderDashboard(isSilentPoll = false) {
       const { stats, settings, commissions, operators, users, transactions, addMoneyRequests } = state;
+
+      const passBanner = document.getElementById('defaultPassBanner');
+      if (passBanner) {
+        passBanner.classList.toggle('hidden', !(settings.admin && settings.admin.mustChangePassword));
+      }
 
       // Mode badge
       const mb = document.getElementById('modeBadge');
@@ -1156,15 +1181,15 @@
           <td class="py-2.5">
             <div class="flex items-center gap-2">
               <div class="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center font-bold text-amber-300 text-sm flex-shrink-0">
-                ${(u.avatar && u.avatar.startsWith('preset:')) ? u.avatar.replace('preset:', '') : (u.name ? u.name.charAt(0).toUpperCase() : 'U')}
+                ${esc((u.avatar && u.avatar.startsWith('preset:')) ? u.avatar.replace('preset:', '') : (u.name ? u.name.charAt(0).toUpperCase() : 'U'))}
               </div>
               <div>
-                <div class="font-bold text-white">${u.name}</div>
-                <div class="text-[10px] text-slate-400 font-mono">${u.id}</div>
+                <div class="font-bold text-white">${esc(u.name)}</div>
+                <div class="text-[10px] text-slate-400 font-mono">${esc(u.id)}</div>
               </div>
             </div>
           </td>
-          <td class="py-2.5 font-mono text-indigo-300 font-bold">${u.phone}</td>
+          <td class="py-2.5 font-mono text-indigo-300 font-bold">${esc(u.phone)}</td>
           <td class="py-2.5 font-extrabold text-emerald-400 text-sm">₹${Number(u.walletBalance || 0).toFixed(2)}</td>
           <td class="py-2.5">
             <div class="font-bold text-white">₹${uTotalAdd.toFixed(2)}</div>
@@ -1180,10 +1205,10 @@
           </td>
           <td class="py-2.5">${u.blocked ? '<span class="text-rose-400 font-bold">Blocked</span>' : '<span class="text-emerald-400 font-bold">Active</span>'}</td>
           <td class="py-2.5 space-x-1">
-            <button onclick="openUserDetail('${u.phone}')" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold">📒 संपूर्ण खाते पहा</button>
-            <button onclick="walletAdjust('${u.id}','credit')" class="px-2 py-1 rounded bg-emerald-600/30 text-emerald-300 font-bold">+ जोडा</button>
-            <button onclick="walletAdjust('${u.id}','debit')" class="px-2 py-1 rounded bg-amber-600/30 text-amber-300 font-bold">- वजा</button>
-            <button onclick="toggleBlockUser('${u.id}')" class="px-2 py-1 rounded bg-rose-600/30 text-rose-300 font-bold">${u.blocked ? 'Unblock' : 'Block'}</button>
+            <button onclick="openUserDetail('${escJs(u.phone)}')" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold">📒 संपूर्ण खाते पहा</button>
+            <button onclick="walletAdjust('${escJs(u.id)}','credit')" class="px-2 py-1 rounded bg-emerald-600/30 text-emerald-300 font-bold">+ जोडा</button>
+            <button onclick="walletAdjust('${escJs(u.id)}','debit')" class="px-2 py-1 rounded bg-amber-600/30 text-amber-300 font-bold">- वजा</button>
+            <button onclick="toggleBlockUser('${escJs(u.id)}')" class="px-2 py-1 rounded bg-rose-600/30 text-rose-300 font-bold">${u.blocked ? 'Unblock' : 'Block'}</button>
           </td>
         </tr>
       `}).join('') : '<tr><td colspan="8" class="py-6 text-center text-slate-500">कोणताही ग्राहक सापडला नाही</td></tr>';
@@ -1214,13 +1239,13 @@
           const profit = (c.apiCommission - c.userCashback).toFixed(2);
           commRows.push(`
             <tr>
-              <td class="py-2.5 font-bold text-white">${op.name}</td>
-              <td class="py-2.5">${serviceBadgeMap[service] || service}</td>
-              <td class="py-2.5"><input id="comm_code_${op.code}" value="${c.apiCode}" class="w-28 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono" /></td>
-              <td class="py-2.5"><input id="comm_api_${op.code}" type="number" step="0.1" value="${c.apiCommission}" class="w-20 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white" /> %</td>
-              <td class="py-2.5"><input id="comm_user_${op.code}" type="number" step="0.1" value="${c.userCashback}" class="w-20 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white" /> %</td>
+              <td class="py-2.5 font-bold text-white">${esc(op.name)}</td>
+              <td class="py-2.5">${serviceBadgeMap[service] || esc(service)}</td>
+              <td class="py-2.5"><input id="comm_code_${esc(op.code)}" value="${esc(c.apiCode)}" class="w-28 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono" /></td>
+              <td class="py-2.5"><input id="comm_api_${esc(op.code)}" type="number" step="0.1" value="${Number(c.apiCommission || 0)}" class="w-20 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white" /> %</td>
+              <td class="py-2.5"><input id="comm_user_${esc(op.code)}" type="number" step="0.1" value="${Number(c.userCashback || 0)}" class="w-20 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white" /> %</td>
               <td class="py-2.5 font-bold text-emerald-400">${profit} %</td>
-              <td class="py-2.5"><input id="comm_en_${op.code}" type="checkbox" ${c.enabled !== false ? 'checked' : ''} class="w-4 h-4 accent-indigo-500" /></td>
+              <td class="py-2.5"><input id="comm_en_${esc(op.code)}" type="checkbox" ${c.enabled !== false ? 'checked' : ''} class="w-4 h-4 accent-indigo-500" /></td>
             </tr>
           `);
         }

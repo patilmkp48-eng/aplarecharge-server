@@ -11,11 +11,36 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 load();
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
-app.use(cors());
+// Security headers for Admin Panel, Checkout & API
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
+
+app.use(
+  cors({
+    origin: [
+      'https://aplarecharge-server.onrender.com',
+      'https://patilmkp48-eng.github.io',
+      /^http:\/\/localhost(:\d+)?$/,
+      /^http:\/\/127\.0\.0\.1(:\d+)?$/,
+    ],
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-firebase-token', 'x-webhook-secret'],
+  })
+);
 app.use(
   express.json({
+    limit: '512kb',
     verify: (req, res, buf) => {
       req.rawBody = buf ? buf.toString() : '';
     },
@@ -27,6 +52,130 @@ app.use('/admin', express.static(path.join(__dirname, 'public')));
 app.get('/', (req, res) => {
   res.redirect('/admin');
 });
+
+// ======================== SECURITY HELPERS & RATE LIMITING ========================
+
+const FIREBASE_PROJECT_ID = 'aplarecharge';
+let firebaseCertCache = { certs: {}, expiresAt: 0 };
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function maskSecret(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (s.length <= 6) return '••••••';
+  return '••••' + s.slice(-5);
+}
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+const rateBuckets = new Map();
+function createRateLimiter(windowMs, maxHits, keyPrefix = 'api') {
+  return (req, res, next) => {
+    const key = `${keyPrefix}:${getClientIp(req)}`;
+    const now = Date.now();
+    let entry = rateBuckets.get(key);
+    if (!entry || now > entry.resetAt) {
+      entry = { count: 1, resetAt: now + windowMs };
+      rateBuckets.set(key, entry);
+      return next();
+    }
+    entry.count++;
+    if (entry.count > maxHits) {
+      return res.status(429).json({ error: 'खूप जास्त प्रयत्न झाले आहेत. कृपया थोड्या वेळाने प्रयत्न करा.' });
+    }
+    return next();
+  };
+}
+
+const adminLoginLockMap = new Map();
+const apiGeneralLimiter = createRateLimiter(60 * 1000, 120, 'gen');
+const authStrictLimiter = createRateLimiter(5 * 60 * 1000, 20, 'auth');
+app.use('/api/', apiGeneralLimiter);
+
+const activeUserTxLocks = new Set();
+
+async function getFirebasePublicCerts() {
+  if (Date.now() < firebaseCertCache.expiresAt && Object.keys(firebaseCertCache.certs).length > 0) {
+    return firebaseCertCache.certs;
+  }
+  const resp = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  if (!resp.ok) throw new Error('Unable to fetch Firebase public keys');
+  const cc = String(resp.headers.get('cache-control') || '');
+  const maxAgeMatch = cc.match(/max-age=(\d+)/);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  const certs = await resp.json();
+  firebaseCertCache = {
+    certs,
+    expiresAt: Date.now() + Math.max(300, maxAgeSec) * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(idToken) {
+  const parts = String(idToken || '').trim().split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (header.alg !== 'RS256' || !header.kid) return null;
+
+    const certs = await getFirebasePublicCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const sigBuf = Buffer.from(parts[2], 'base64url');
+    if (!verifier.verify(certPem, sigBuf)) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+    if (!payload.sub || typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+
+    const cleanPhone = String(payload.phone_number || '').replace(/\D/g, '').slice(-10);
+    return { uid: payload.sub, phone: cleanPhone, payload };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function verifyClientIdentity(req, targetPhone) {
+  const cleanTarget = String(targetPhone || '').replace(/\D/g, '').slice(-10);
+  if (cleanTarget.length !== 10) return { ok: false, reason: 'INVALID_PHONE' };
+
+  const authHeader = String(req.headers.authorization || '');
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (bearer && db().sessions && db().sessions[bearer]) {
+    const sessUserId = db().sessions[bearer];
+    const sessUser = (db().users || []).find((u) => u.id === sessUserId);
+    if (sessUser && sessUser.phone === cleanTarget) {
+      return { ok: true, user: sessUser, method: 'SESSION' };
+    }
+  }
+
+  const fbToken = String(req.headers['x-firebase-token'] || '').trim();
+  if (fbToken) {
+    const verified = await verifyFirebaseIdToken(fbToken);
+    if (verified && verified.phone === cleanTarget) {
+      return { ok: true, method: 'FIREBASE_JWT' };
+    }
+  }
+
+  return { ok: false, reason: 'UNAUTHORIZED' };
+}
 
 // ======================== AUTH MIDDLEWARES ========================
 
@@ -171,18 +320,55 @@ function getOrCreateUserByPhone(phone, name, avatar) {
   return { user, dirty };
 }
 
+// Exchange verified Firebase ID Token for an app session token
+app.post('/api/auth/firebase-session', authStrictLimiter, async (req, res) => {
+  const idToken = String(req.body?.idToken || req.headers['x-firebase-token'] || '').trim();
+  const requestedPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  const name = String(req.body?.name || '').trim();
+
+  if (!idToken) {
+    return res.status(401).json({ error: 'Firebase टोकन आवश्यक आहे.' });
+  }
+  const verified = await verifyFirebaseIdToken(idToken);
+  if (!verified || verified.phone.length !== 10) {
+    return res.status(401).json({ error: 'अवैध किंवा एक्सपायर झालेले लॉगिन टोकन! कृपया पुन्हा लॉगिन करा.' });
+  }
+  if (requestedPhone && requestedPhone !== verified.phone) {
+    return res.status(403).json({ error: 'मोबाईल नंबर व टोकन जुळत नाही!' });
+  }
+
+  const { user } = getOrCreateUserByPhone(verified.phone, name);
+  if (!user) return res.status(400).json({ error: 'अवैध मोबाईल नंबर.' });
+  if (user.blocked) {
+    return res.status(403).json({ error: 'तुमचे खाते Admin ने ब्लॉक केले आहे.' });
+  }
+
+  const token = newToken();
+  if (!db().sessions) db().sessions = {};
+  db().sessions[token] = user.id;
+  save();
+
+  res.json({ success: true, token, user });
+});
+
 // Update User Profile (Name & Avatar only — Registered Login Phone is strictly immutable!)
-app.post('/api/user/update-profile', (req, res) => {
+app.post('/api/user/update-profile', async (req, res) => {
   const { phone, oldPhone, name, avatar } = req.body;
-  const cleanPhone = String(phone || oldPhone || '').replace(/\D/g, '');
+  const cleanPhone = String(phone || oldPhone || '').replace(/\D/g, '').slice(-10);
 
   if (cleanPhone.length !== 10) {
     return res.status(400).json({ error: 'कृपया वैध १० अंकी नोंदणीकृत मोबाईल नंबर टाका.' });
   }
 
-  const { user } = getOrCreateUserByPhone(cleanPhone, name, avatar);
-  if (name && name.trim() && !name.includes('?')) {
-    user.name = name.trim();
+  const authCheck = await verifyClientIdentity(req, cleanPhone);
+  if (!authCheck.ok) {
+    return res.status(401).json({ error: 'प्रोफाईल बदलण्यासाठी कृपया लॉगिन पडताळणी पूर्ण करा.' });
+  }
+
+  const safeName = String(name || '').replace(/[<>]/g, '').trim().slice(0, 60);
+  const { user } = getOrCreateUserByPhone(cleanPhone, safeName, avatar);
+  if (safeName && !safeName.includes('?')) {
+    user.name = safeName;
     unifyAccountsByPhone(db());
   }
 
@@ -199,125 +385,44 @@ function safeIsoDate(val) {
   return new Date().toISOString();
 }
 
-// Direct Mobile App Sync Endpoint (Bi-directionally syncs user wallet, addMoney, txns, settings & commissions with Web Admin Panel)
-app.post('/api/client-sync', (req, res) => {
-  const { phone, name, clientAddMoney, clientTransactions, syncServices } = req.body;
-  const cleanPhone = String(phone || '').replace(/\D/g, '');
+// Direct Mobile App Sync Endpoint (Strictly Read-Only Sync from Server to App — No Client-Side Ledger Manipulation)
+app.post('/api/client-sync', async (req, res) => {
+  const { phone, name } = req.body;
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   let dirty = false;
-
-  if (syncServices && typeof syncServices === 'object') {
-    db().settings.services = { ...db().settings.services, ...syncServices };
-    dirty = true;
-  }
 
   let user = null;
   if (cleanPhone.length === 10) {
-    const resUser = getOrCreateUserByPhone(cleanPhone, name);
-    user = resUser.user;
-    if (resUser.dirty) dirty = true;
+    const authCheck = await verifyClientIdentity(req, cleanPhone);
+    const existing = db().users.find((u) => u.phone === cleanPhone);
+    if (existing) {
+      user = existing;
+      if (authCheck.ok && name && !isGenericUserName(name, cleanPhone)) {
+        const safeName = String(name).replace(/[<>]/g, '').trim().slice(0, 60);
+        if (safeName && user.name !== safeName && isGenericUserName(user.name, cleanPhone)) {
+          user.name = safeName;
+          dirty = true;
+        }
+      }
+    } else {
+      // Allow creating initial profile only for authenticated sessions (or generic placeholder for play test phone)
+      const safeName = authCheck.ok
+        ? String(name || '').replace(/[<>]/g, '').trim().slice(0, 60)
+        : '';
+      const resUser = getOrCreateUserByPhone(cleanPhone, safeName);
+      user = resUser.user;
+      if (resUser.dirty) dirty = true;
+    }
   }
 
   if (!db().paymentOrders) db().paymentOrders = [];
   if (!db().addMoneyRequests) db().addMoneyRequests = [];
   if (!db().transactions) db().transactions = [];
 
-  // Sync any verified Add Money / Gateway Orders completed in the Mobile App
-  if (user && Array.isArray(clientAddMoney)) {
-    for (const item of clientAddMoney) {
-      const reqId = String(item.id || '').trim();
-      if (!reqId) continue;
-      const alreadyInAdd = db().addMoneyRequests.find((r) => r.id === reqId);
-      const alreadyInOrders = db().paymentOrders.find((o) => o.orderId === reqId && o.credited);
-      if (!alreadyInAdd && !alreadyInOrders) {
-        const amt = Number(item.amount) || 0;
-        const rawStatus = String(item.status || 'APPROVED').toLowerCase();
-        const normStatus = rawStatus === 'approved' || rawStatus === 'success' ? 'approved' : rawStatus === 'pending' ? 'pending' : 'rejected';
-        const itemDate = safeIsoDate(item.createdAt);
-        if (amt > 0) {
-          if (normStatus === 'approved') {
-            user.walletBalance = Number((user.walletBalance + amt).toFixed(2));
-          }
-          db().addMoneyRequests.unshift({
-            id: reqId,
-            userId: user.id,
-            userPhone: cleanPhone,
-            userName: user.name,
-            amount: amt,
-            utrNumber: String(item.utr || item.utrNumber || 'Gateway Verified'),
-            status: normStatus,
-            createdAt: itemDate,
-          });
-          db().paymentOrders.unshift({
-            orderId: reqId,
-            userId: user.id,
-            userPhone: cleanPhone,
-            userName: user.name,
-            amount: amt,
-            preferredApp: 'UPI App',
-            provider: db().settings.paymentGateway?.provider || 'UPIGateway',
-            mode: db().settings.paymentGateway?.mode || 'sandbox',
-            status: normStatus === 'approved' ? 'SUCCESS' : 'FAILED',
-            credited: normStatus === 'approved',
-            bankUtr: String(item.utr || item.utrNumber || ''),
-            createdAt: itemDate,
-          });
-          dirty = true;
-        }
-      }
-    }
-  }
-
-  // Sync any Recharges or Admin Debits completed in the Mobile App / Local Server
-  if (user && Array.isArray(clientTransactions)) {
-    for (const t of clientTransactions) {
-      const txnId = String(t.id || '').trim();
-      if (!txnId || txnId === 'TXN102938') continue; // Skip static initial sample txn
-      const exists = db().transactions.find((x) => x.id === txnId);
-      if (!exists) {
-        const amt = Number(t.amount) || 0;
-        const cb = Number(t.cashback) || 0;
-        const prof = Number(t.adminProfit) || 0;
-        const st = String(t.status || 'SUCCESS').toLowerCase();
-        const svc = String(t.category || t.service || 'mobile').toLowerCase();
-        const opCode = String(t.operatorCode || 'JIO');
-        const isDebit = svc === 'debit' || opCode === 'ADMIN_DEBIT';
-        const txnDate = safeIsoDate(t.createdAt);
-        if (amt > 0) {
-          if (!isDebit && st === 'success') {
-            user.walletBalance = Number(Math.max(0, user.walletBalance - amt + cb).toFixed(2));
-            user.totalCashback = Number(((user.totalCashback || 0) + cb).toFixed(2));
-          }
-          db().transactions.unshift({
-            id: txnId,
-            userId: user.id,
-            userPhone: cleanPhone,
-            userName: user.name,
-            service: isDebit ? 'debit' : svc,
-            operatorCode: isDebit ? 'ADMIN_DEBIT' : opCode,
-            operatorName: String(t.operatorName || (isDebit ? 'Admin वजावट' : 'Reliance Jio')),
-            number: String(t.number || cleanPhone),
-            customerName: isDebit ? user.name : '',
-            amount: amt,
-            cashback: isDebit ? 0 : cb,
-            adminProfit: isDebit ? 0 : prof,
-            status: st === 'refunded' ? 'failed' : st,
-            refunded: st === 'refunded',
-            apiRef: String(t.operatorRef || t.apiRef || (isDebit ? 'ADMIN_DEBIT' : '')),
-            message: String(t.message || (isDebit ? 'Admin पॅनेलमधून रक्कम वजा करण्यात आली (Debited by Admin)' : 'रिचार्ज यशस्वी')),
-            createdAt: txnDate,
-          });
-          dirty = true;
-        }
-      }
-    }
-  }
-
   if (user) {
     recalculateUserLedger(user);
   }
   if (dirty) {
-    db().addMoneyRequests.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-    db().transactions.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
     save();
   }
 
@@ -352,7 +457,7 @@ app.post('/api/client-sync', (req, res) => {
       planApi: {
         mode: s.planApi?.mode || 'smart',
         providerName: s.planApi?.providerName || 'Mplan / KwikAPI / PlanAPI',
-        apiKey: s.planApi?.apiKey || '',
+        apiKey: s.planApi?.mode === 'live' ? (s.planApi?.apiKey || '') : '',
         rOfferUrl:
           s.planApi?.rOfferUrl ||
           'https://api.mplan.in/api/Plans.php?apikey={apikey}&offer=roffer&tel={number}&operator={operator}',
@@ -368,19 +473,38 @@ app.post('/api/client-sync', (req, res) => {
   });
 });
 
-// Direct Mobile App Recharge Endpoint
+// Direct Mobile App Recharge Endpoint (Authenticated + Concurrency Locked)
 app.post('/api/client-recharge', async (req, res) => {
   const { phone, name, service, operator, number, amount } = req.body;
-  const cleanPhone = String(phone || '').replace(/\D/g, '');
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) {
     return res.status(400).json({ error: 'कृपया १० अंकी वैध मोबाईल नंबरने लॉगिन करा.' });
   }
+  if (cleanPhone === '9999999999') {
+    return res.status(403).json({ error: 'Play Store टेस्ट खात्यातून रिअल रिचार्ज करण्याची परवानगी नाही.' });
+  }
+
+  const authCheck = await verifyClientIdentity(req, cleanPhone);
+  if (!authCheck.ok) {
+    return res.status(401).json({ error: 'असुरक्षित विनंती नाकारली! कृपया ॲपमधून पुन्हा OTP ने लॉगिन करा.' });
+  }
+
+  const numAmount = Number(amount);
+  if (!Number.isFinite(numAmount) || numAmount < 1 || numAmount > 50000) {
+    return res.status(400).json({ error: 'कृपया वैध रिचार्ज रक्कम (₹१ ते ₹५०,०००) टाका.' });
+  }
+
+  const cleanTarget = String(number || '').replace(/[<>]/g, '').trim();
+  if (cleanTarget.length < 4 || cleanTarget.length > 30) {
+    return res.status(400).json({ error: 'कृपया वैध मोबाईल / ग्राहक क्रमांक टाका.' });
+  }
+
   const { user } = getOrCreateUserByPhone(cleanPhone, name);
+  if (!user) return res.status(400).json({ error: 'ग्राहक खाते सापडले नाही.' });
   if (user.blocked) {
     return res.status(403).json({ error: 'तुमचे खाते Admin ने ब्लॉक केले आहे.' });
   }
 
-  const numAmount = Number(amount);
   const s = db().settings;
   const svcKey = String(service || 'mobile').toLowerCase();
   if (s.services[svcKey] === false) {
@@ -395,72 +519,84 @@ app.post('/api/client-recharge', async (req, res) => {
     return res.status(400).json({ error: `${op.name} सेवा सध्या बंद आहे.` });
   }
 
-  const reqId = newId('TXN');
-  const cashback = Number(((numAmount * (comm.userCashback || 0)) / 100).toFixed(2));
-  const netPayable = Number(Math.max(0, numAmount - cashback).toFixed(2));
-  const totalCommission = Number(((numAmount * (comm.apiCommission || 0)) / 100).toFixed(2));
-  const adminProfit = Number((totalCommission - cashback).toFixed(2));
-
-  if (user.walletBalance + 0.01 < netPayable) {
-    return res.status(400).json({ error: `वॉलेटमध्ये पुरेसा बॅलन्स नाही! (लागणारी रक्कम: ₹${netPayable.toFixed(2)}, शिल्लक: ₹${user.walletBalance.toFixed(2)})` });
+  // Per-User Concurrency Lock (Prevents Double-Spend Race Condition)
+  if (activeUserTxLocks.has(user.id)) {
+    return res.status(429).json({ error: 'तुमचा एक व्यवहार आधीच प्रक्रियेत आहे. कृपया ५ सेकंद थांबा.' });
   }
+  activeUserTxLocks.add(user.id);
 
-  // Instant Upfront Discount: deduct only (amount - discount) while Pay2All executes full plan amount!
-  user.walletBalance = Number(Math.max(0, user.walletBalance - netPayable).toFixed(2));
+  try {
+    recalculateUserLedger(user);
+    const reqId = newId('TXN');
+    const cashback = Number(((numAmount * (comm.userCashback || 0)) / 100).toFixed(2));
+    const netPayable = Number(Math.max(1, numAmount - cashback).toFixed(2));
+    const totalCommission = Number(((numAmount * (comm.apiCommission || 0)) / 100).toFixed(2));
+    const adminProfit = Number((totalCommission - cashback).toFixed(2));
 
-  const txn = {
-    id: reqId,
-    userId: user.id,
-    userPhone: user.phone,
-    userName: user.name,
-    service: svcKey,
-    operatorCode: op.code,
-    operatorName: op.name,
-    number: String(number).trim(),
-    customerName: '',
-    amount: numAmount,
-    netPaid: netPayable,
-    cashback,
-    adminProfit,
-    status: 'pending',
-    apiRef: null,
-    message: 'प्रक्रियेत आहे...',
-    createdAt: new Date().toISOString(),
-  };
-
-  db().transactions.unshift(txn);
-  save();
-
-  const result = await doRecharge(
-    { number: txn.number, apiCode: comm.apiCode || op.code, amount: numAmount, reqId },
-    s
-  );
-
-  txn.status = result.status;
-  txn.apiRef = result.apiRef;
-  txn.message = result.message;
-
-  if (result.status === 'success') {
-    if (cashback > 0) {
-      user.totalCashback = Number(((user.totalCashback || 0) + cashback).toFixed(2));
+    if (user.walletBalance + 0.01 < netPayable) {
+      return res.status(400).json({ error: `वॉलेटमध्ये पुरेसा बॅलन्स नाही! (लागणारी रक्कम: ₹${netPayable.toFixed(2)}, शिल्लक: ₹${user.walletBalance.toFixed(2)})` });
     }
-    if (db().apiWalletBalance > 0) {
-      db().apiWalletBalance = Number((db().apiWalletBalance - (numAmount - totalCommission)).toFixed(2));
+
+    // Instant Upfront Discount: deduct only (amount - discount) while Pay2All executes full plan amount!
+    user.walletBalance = Number(Math.max(0, user.walletBalance - netPayable).toFixed(2));
+
+    const txn = {
+      id: reqId,
+      userId: user.id,
+      userPhone: user.phone,
+      userName: user.name,
+      service: svcKey,
+      operatorCode: op.code,
+      operatorName: op.name,
+      number: cleanTarget,
+      customerName: '',
+      amount: numAmount,
+      netPaid: netPayable,
+      cashback,
+      adminProfit,
+      status: 'pending',
+      apiRef: null,
+      message: 'प्रक्रियेत आहे...',
+      createdAt: new Date().toISOString(),
+    };
+
+    db().transactions.unshift(txn);
+    save();
+
+    const result = await doRecharge(
+      { number: txn.number, apiCode: comm.apiCode || op.code, amount: numAmount, reqId },
+      s
+    );
+
+    txn.status = result.status;
+    txn.apiRef = result.apiRef;
+    txn.message = result.message;
+
+    if (result.status === 'success') {
+      if (cashback > 0) {
+        user.totalCashback = Number(((user.totalCashback || 0) + cashback).toFixed(2));
+      }
+      if (db().apiWalletBalance > 0) {
+        db().apiWalletBalance = Number((db().apiWalletBalance - (numAmount - totalCommission)).toFixed(2));
+      }
+    } else if (result.status === 'failed') {
+      user.walletBalance = Number((user.walletBalance + netPayable).toFixed(2));
+      txn.cashback = 0;
+      txn.adminProfit = 0;
+      txn.refunded = true;
     }
-  } else if (result.status === 'failed') {
-    user.walletBalance = Number((user.walletBalance + netPayable).toFixed(2));
-    txn.cashback = 0;
-    txn.adminProfit = 0;
-    txn.refunded = true;
+
+    recalculateUserLedger(user);
+    save();
+    return res.json({ success: true, transaction: txn, user });
+  } finally {
+    activeUserTxLocks.delete(user.id);
   }
-
-  save();
-  res.json({ success: true, transaction: txn, user });
 });
 
 // ======================== METHOD 2: AUTOMATIC PAYMENT GATEWAY (ANTI-FRAUD) ========================
 
-const GATEWAY_HMAC_SECRET = 'apla_recharge_pg_hmac_secret_2026';
+const GATEWAY_HMAC_SECRET = process.env.GATEWAY_HMAC_SECRET || 'apla_recharge_pg_hmac_secret_2026_hardened';
 
 function resolveCashfreeSecret(pg) {
   if (process.env.CASHFREE_SECRET_KEY) return process.env.CASHFREE_SECRET_KEY;
@@ -481,15 +617,33 @@ function signPaymentOrder(orderId, phone, amount) {
     .digest('hex');
 }
 
-// Step 1: Create Tamper-Proof Payment Gateway Order
+function safeEqualString(a, b) {
+  const sA = String(a || '');
+  const sB = String(b || '');
+  if (!sA || sA.length !== sB.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(sA), Buffer.from(sB));
+}
+
+// Step 1: Create Tamper-Proof Payment Gateway Order (Authenticated)
 app.post('/api/payment/create-order', async (req, res) => {
   const { phone, name, amount, preferredApp } = req.body;
-  const cleanPhone = String(phone || '9876543210').replace(/\D/g, '');
+  const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   const numAmount = Number(Number(amount).toFixed(2));
   const s = db().settings;
 
-  if (!numAmount || numAmount < 1) {
-    return res.status(400).json({ error: 'किमान ₹1 रक्कम टाका.' });
+  if (cleanPhone.length !== 10) {
+    return res.status(400).json({ error: 'कृपया वैध १० अंकी मोबाईल नंबरने लॉगिन करा.' });
+  }
+  if (cleanPhone === '9999999999') {
+    return res.status(403).json({ error: 'टेस्ट खात्यातून पेमेंट ऑर्डर तयार करता येत नाही.' });
+  }
+  const authCheck = await verifyClientIdentity(req, cleanPhone);
+  if (!authCheck.ok) {
+    return res.status(401).json({ error: 'पेमेंट ऑर्डर तयार करण्यासाठी लॉगिन पडताळणी आवश्यक आहे.' });
+  }
+
+  if (!Number.isFinite(numAmount) || numAmount < 1 || numAmount > 50000) {
+    return res.status(400).json({ error: 'किमान ₹1 ते ₹50,000 दरम्यान वैध रक्कम टाका.' });
   }
 
   const { user } = getOrCreateUserByPhone(cleanPhone, name);
@@ -616,47 +770,22 @@ app.post('/api/payment/create-order', async (req, res) => {
 
 // Step 2: Verify Payment Gateway Order & Auto-Credit Wallet (Zero-Fraud Verified)
 app.post('/api/payment/verify-order', async (req, res) => {
-  const { orderId, signature, gatewayStatus, phone, name, amount, preferredApp } = req.body;
+  const { orderId, signature, gatewayStatus } = req.body;
   if (!db().paymentOrders) db().paymentOrders = [];
-  let order = db().paymentOrders.find((o) => o.orderId === orderId);
-
-  // If order was initiated on the mobile client while connection was briefly unreachable, register it after validating client signature
-  if (!order && orderId && amount && phone) {
-    const cleanPhone = String(phone).replace(/\D/g, '');
-    const numAmt = Number(amount);
-    const expectedClientSig = `SIG_${orderId}_${numAmt.toFixed(2)}_${cleanPhone}`;
-    const expectedServerSig = signPaymentOrder(orderId, cleanPhone, numAmt);
-    if (signature === expectedClientSig || signature === expectedServerSig) {
-      const { user: u } = getOrCreateUserByPhone(cleanPhone, name);
-      if (u) {
-        order = {
-          orderId,
-          userId: u.id,
-          userPhone: cleanPhone,
-          userName: u.name,
-          amount: numAmt,
-          preferredApp: preferredApp || 'PhonePe',
-          provider: db().settings.paymentGateway?.provider || 'UPIGateway',
-          mode: db().settings.paymentGateway?.mode || 'sandbox',
-          signature: expectedServerSig,
-          status: 'INITIATED',
-          credited: false,
-          bankUtr: null,
-          createdAt: new Date().toISOString(),
-        };
-        db().paymentOrders.unshift(order);
-      }
-    }
-  }
+  const order = db().paymentOrders.find((o) => o.orderId === String(orderId || '').trim());
 
   if (!order) {
     return res.status(404).json({ error: 'पेमेंट ऑर्डर सापडली नाही! (Invalid Order ID)' });
   }
 
-  // Anti-Fraud Lock 1: Verify cryptographic HMAC signature (or verified client order signature)
+  const authCheck = await verifyClientIdentity(req, order.userPhone);
+  if (!authCheck.ok) {
+    return res.status(401).json({ error: 'पेमेंट पडताळणीसाठी लॉगिन टोकन आवश्यक आहे.' });
+  }
+
+  // Anti-Fraud Lock 1: Verify strict cryptographic HMAC signature only (constant-time)
   const expectedSig = signPaymentOrder(order.orderId, order.userPhone, order.amount);
-  const expectedClientSig = `SIG_${order.orderId}_${Number(order.amount).toFixed(2)}_${order.userPhone}`;
-  if (signature !== expectedSig && signature !== expectedClientSig) {
+  if (!safeEqualString(signature, expectedSig)) {
     return res.status(403).json({ error: 'सुरक्षा तपासणी अयशस्वी! (Invalid Order Signature - Fraud Blocked)' });
   }
 
@@ -812,10 +941,10 @@ app.post('/api/payment/verify-order', async (req, res) => {
   });
 });
 
-// Step 3: Cashfree Real-time Webhook & Return URL Endpoints
+// Step 3: Cashfree Real-time Webhook (Strict HMAC-SHA256 Signature & Timestamp Verification)
 app.all(['/api/payment/cashfree-webhook', '/api/payment/webhook'], async (req, res) => {
-  const timestamp = req.headers['x-webhook-timestamp'];
-  const receivedSig = req.headers['x-webhook-signature'];
+  const timestamp = String(req.headers['x-webhook-timestamp'] || '').trim();
+  const receivedSig = String(req.headers['x-webhook-signature'] || '').trim();
   const rawBody = req.rawBody || '';
   const pg = db().settings.paymentGateway || {};
   const cfSecret = resolveCashfreeSecret(pg);
@@ -823,12 +952,20 @@ app.all(['/api/payment/cashfree-webhook', '/api/payment/webhook'], async (req, r
   let isValidSignature = false;
   if (timestamp && receivedSig && rawBody && cfSecret) {
     try {
+      const tsNum = Number(timestamp);
+      const nowSec = Math.floor(Date.now() / 1000);
+      // Reject webhooks older/newer than 15 minutes (replay protection)
+      const isFresh = Number.isFinite(tsNum) && Math.abs(nowSec - tsNum) <= 900;
       const computed = crypto
         .createHmac('sha256', cfSecret)
         .update(timestamp + rawBody)
         .digest('base64');
-      isValidSignature = computed === receivedSig;
+      isValidSignature = isFresh && safeEqualString(computed, receivedSig);
     } catch (_) {}
+  }
+
+  if (!isValidSignature) {
+    return res.status(403).json({ error: 'Invalid or missing Cashfree webhook signature' });
   }
 
   // Parse webhook payload
@@ -837,7 +974,7 @@ app.all(['/api/payment/cashfree-webhook', '/api/payment/webhook'], async (req, r
   const paymentStatus = String(body?.data?.payment?.payment_status || body?.data?.link?.link_status || body?.type || '').toUpperCase();
 
   if (orderId) {
-    let order = (db().paymentOrders || []).find((o) => o.orderId === orderId);
+    const order = (db().paymentOrders || []).find((o) => o.orderId === orderId);
     if (order && !order.credited && (paymentStatus.includes('SUCCESS') || paymentStatus === 'PAID')) {
       order.status = 'SUCCESS';
       order.credited = true;
@@ -867,8 +1004,14 @@ app.all(['/api/payment/cashfree-webhook', '/api/payment/webhook'], async (req, r
   res.status(200).json({ status: 'ok' });
 });
 
-// Pay2All Recharge Status Callback / Webhook
+// Pay2All Recharge Status Callback / Webhook (Protected + Exact NetPaid Refund)
 app.all(['/api/recharge/pay2all-webhook', '/pay2all/callback'], (req, res) => {
+  const configuredSecret = String(process.env.PAY2ALL_WEBHOOK_SECRET || '').trim();
+  const receivedSecret = String(req.query.secret || req.headers['x-webhook-secret'] || '').trim();
+  if (configuredSecret && !safeEqualString(configuredSecret, receivedSecret)) {
+    return res.status(403).json({ error: 'Invalid webhook secret' });
+  }
+
   const body = { ...(req.query || {}), ...(req.body || {}) };
   const clientId = String(body.client_id || body?.data?.client_id || '').trim();
   const statusId = Number(body.status_id ?? body?.data?.status_id);
@@ -884,18 +1027,20 @@ app.all(['/api/recharge/pay2all-webhook', '/pay2all/callback'], (req, res) => {
         if (utr) txn.apiRef = utr;
         txn.message = 'रिचार्ज यशस्वी (Pay2All)';
         if (user && txn.cashback > 0) {
-          user.walletBalance = Number((user.walletBalance + txn.cashback).toFixed(2));
           user.totalCashback = Number(((user.totalCashback || 0) + txn.cashback).toFixed(2));
         }
+        if (user) recalculateUserLedger(user);
         save();
       } else if (statusId === 2 || statusStr === 'failed' || statusStr === 'failure') {
         txn.status = 'failed';
-        txn.message = body.message || 'ऑपरेटरकडून रिचार्ज असफल - रक्कम रिफंड केली';
+        txn.message = String(body.message || 'ऑपरेटरकडून रिचार्ज असफल - रक्कम रिफंड केली').slice(0, 120);
         if (!txn.refunded && user) {
-          user.walletBalance = Number((user.walletBalance + txn.amount).toFixed(2));
+          const refundAmt = Number(txn.netPaid ?? Math.max(0, Number(txn.amount || 0) - Number(txn.cashback || 0)));
+          user.walletBalance = Number((user.walletBalance + refundAmt).toFixed(2));
           txn.cashback = 0;
           txn.adminProfit = 0;
           txn.refunded = true;
+          recalculateUserLedger(user);
         }
         save();
       }
@@ -906,7 +1051,7 @@ app.all(['/api/recharge/pay2all-webhook', '/pay2all/callback'], (req, res) => {
 
 app.get('/api/payment/cashfree-checkout', (req, res) => {
   const sessionId = String(req.query.session_id || '').trim();
-  const orderId = String(req.query.order_id || '').trim();
+  const orderId = escapeHtml(String(req.query.order_id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40));
   res.send(`
     <!DOCTYPE html>
     <html>
@@ -945,7 +1090,7 @@ app.get('/api/payment/cashfree-checkout', (req, res) => {
 });
 
 app.get('/api/payment/cashfree-return', async (req, res) => {
-  const orderId = String(req.query.order_id || '').trim();
+  const orderId = String(req.query.order_id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
   let statusText = 'तुमचे पेमेंट तपासले जात आहे. कृपया AplaRecharge ॲप उघडा.';
   let icon = '✅';
 
@@ -967,7 +1112,7 @@ app.get('/api/payment/cashfree-return', async (req, res) => {
       const orderStatus = String(cfData?.order_status || '').toUpperCase();
       if (orderStatus === 'PAID') {
         statusText = `पेमेंट यशस्वी झाले! रक्कम तुमच्या AplaRecharge वॉलेटमध्ये जमा झाली आहे.`;
-        let order = (db().paymentOrders || []).find((o) => o.orderId === orderId);
+        const order = (db().paymentOrders || []).find((o) => o.orderId === orderId);
         if (order && !order.credited) {
           order.status = 'SUCCESS';
           order.credited = true;
@@ -992,7 +1137,7 @@ app.get('/api/payment/cashfree-return', async (req, res) => {
         }
       } else if (orderStatus && orderStatus !== 'ACTIVE') {
         icon = '⚠️';
-        statusText = `पेमेंट स्थिती: ${orderStatus}. कृपया AplaRecharge ॲपमध्ये तपासा.`;
+        statusText = `पेमेंट स्थिती: ${escapeHtml(orderStatus)}. कृपया AplaRecharge ॲपमध्ये तपासा.`;
       }
     } catch (_) {}
   }
@@ -1018,7 +1163,7 @@ app.get('/api/payment/cashfree-return', async (req, res) => {
           <div class="icon">${icon}</div>
           <h2>पेमेंट प्रक्रिया पूर्ण झाली!</h2>
           <p>${statusText}</p>
-          <p style="font-size: 12px; color: #64748b;">Order Ref: ${orderId}</p>
+          <p style="font-size: 12px; color: #64748b;">Order Ref: ${escapeHtml(orderId)}</p>
         </div>
       </body>
     </html>
@@ -1077,14 +1222,33 @@ app.get('/api/me', requireUser, (req, res) => {
   res.json({ user: req.user, transactions: myTxns, addMoneyRequests: myAddMoney });
 });
 
-// Delete User Account & Personal Data (Google Play Store Mandatory Account Deletion Policy)
-app.post('/api/user/delete-account', (req, res) => {
-  const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '');
+// Delete User Account & Personal Data (Requires Auth for instant deletion; Web Portal logs verified request)
+app.post('/api/user/delete-account', async (req, res) => {
+  const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) {
     return res.status(400).json({ error: 'कृपया १० अंकी मोबाईल नंबर द्या.' });
   }
   const d = db();
+  const authCheck = await verifyClientIdentity(req, cleanPhone);
+  if (!authCheck.ok) {
+    if (!Array.isArray(d.deletionRequests)) d.deletionRequests = [];
+    d.deletionRequests.unshift({
+      phone: cleanPhone,
+      reason: String(req.body?.reason || '').slice(0, 200),
+      requestedAt: new Date().toISOString(),
+    });
+    save();
+    return res.json({
+      success: true,
+      pendingVerification: true,
+      message: 'तुमची खाते डिलीट करण्याची विनंती नोंदवली आहे. सुरक्षेसाठी पडताळणीनंतर खाते हटवले जाईल.',
+    });
+  }
+
   d.users = (d.users || []).filter((u) => u.phone !== cleanPhone);
+  for (const [tok, uid] of Object.entries(d.sessions || {})) {
+    if (uid === `USR_${cleanPhone}`) delete d.sessions[tok];
+  }
   save();
   res.json({
     success: true,
@@ -1111,13 +1275,13 @@ app.post('/api/bill/fetch', requireUser, (req, res) => {
   res.json({ success: true, bill });
 });
 
-// Perform Recharge (Mobile / DTH / Electricity)
+// Perform Recharge (Mobile / DTH / Electricity) with Range Check + Concurrency Lock
 app.post('/api/recharge', requireUser, async (req, res) => {
   const { service, operator, number, amount, customerName } = req.body;
   const numAmount = Number(amount);
 
-  if (!service || !operator || !number || !numAmount || numAmount <= 0) {
-    return res.status(400).json({ error: 'कृपया सर्व माहिती योग्य प्रकारे भरा.' });
+  if (!service || !operator || !number || !Number.isFinite(numAmount) || numAmount < 1 || numAmount > 50000) {
+    return res.status(400).json({ error: 'कृपया वैध रक्कम (₹१ ते ₹५०,०००) व सर्व माहिती योग्य प्रकारे भरा.' });
   }
 
   const s = db().settings;
@@ -1134,69 +1298,83 @@ app.post('/api/recharge', requireUser, async (req, res) => {
   }
 
   const user = req.user;
-  const reqId = newId('TXN');
-  const cashback = Number(((numAmount * (comm.userCashback || 0)) / 100).toFixed(2));
-  const netPayable = Number(Math.max(0, numAmount - cashback).toFixed(2));
-  const totalCommission = Number(((numAmount * (comm.apiCommission || 0)) / 100).toFixed(2));
-  const adminProfit = Number((totalCommission - cashback).toFixed(2));
-
-  if (user.walletBalance + 0.01 < netPayable) {
-    return res.status(400).json({ error: `वॉलेटमध्ये पुरेसा बॅलन्स नाही! (लागणारी रक्कम: ₹${netPayable.toFixed(2)}, शिल्लक: ₹${user.walletBalance.toFixed(2)})` });
+  if (user.phone === '9999999999') {
+    return res.status(403).json({ error: 'टेस्ट खात्यातून रिचार्ज करण्याची परवानगी नाही.' });
   }
-
-  // Deduct net payable (instant upfront discount)
-  user.walletBalance = Number(Math.max(0, user.walletBalance - netPayable).toFixed(2));
-
-  const txn = {
-    id: reqId,
-    userId: user.id,
-    userPhone: user.phone,
-    userName: user.name,
-    service,
-    operatorCode: op.code,
-    operatorName: op.name,
-    number: String(number).trim(),
-    customerName: customerName || '',
-    amount: numAmount,
-    netPaid: netPayable,
-    cashback,
-    adminProfit,
-    status: 'pending',
-    apiRef: null,
-    message: 'प्रक्रियेत आहे...',
-    createdAt: new Date().toISOString(),
-  };
-
-  db().transactions.unshift(txn);
-  save();
-
-  // Execute Recharge via Provider (Demo or Live)
-  const result = await doRecharge(
-    { number: txn.number, apiCode: comm.apiCode || op.code, amount: numAmount, reqId },
-    s
-  );
-
-  txn.status = result.status;
-  txn.apiRef = result.apiRef;
-  txn.message = result.message;
-
-  if (result.status === 'success') {
-    if (cashback > 0) {
-      user.totalCashback = Number(((user.totalCashback || 0) + cashback).toFixed(2));
-    }
-    if (db().apiWalletBalance > 0) {
-      db().apiWalletBalance = Number((db().apiWalletBalance - (numAmount - totalCommission)).toFixed(2));
-    }
-  } else if (result.status === 'failed') {
-    // Auto-refund exact netPayable on immediate failure
-    user.walletBalance = Number((user.walletBalance + netPayable).toFixed(2));
-    txn.cashback = 0;
-    txn.adminProfit = 0;
-    txn.refunded = true;
+  if (activeUserTxLocks.has(user.id)) {
+    return res.status(429).json({ error: 'तुमचा एक व्यवहार प्रक्रियेत आहे. कृपया ५ सेकंद थांबा.' });
   }
+  activeUserTxLocks.add(user.id);
 
-  save();
-  res.json({ success: result.status !== 'failed', transaction: txn, walletBalance: user.walletBalance });
+  try {
+    recalculateUserLedger(user);
+    const reqId = newId('TXN');
+    const cashback = Number(((numAmount * (comm.userCashback || 0)) / 100).toFixed(2));
+    const netPayable = Number(Math.max(1, numAmount - cashback).toFixed(2));
+    const totalCommission = Number(((numAmount * (comm.apiCommission || 0)) / 100).toFixed(2));
+    const adminProfit = Number((totalCommission - cashback).toFixed(2));
+
+    if (user.walletBalance + 0.01 < netPayable) {
+      return res.status(400).json({ error: `वॉलेटमध्ये पुरेसा बॅलन्स नाही! (लागणारी रक्कम: ₹${netPayable.toFixed(2)}, शिल्लक: ₹${user.walletBalance.toFixed(2)})` });
+    }
+
+    // Deduct net payable (instant upfront discount)
+    user.walletBalance = Number(Math.max(0, user.walletBalance - netPayable).toFixed(2));
+
+    const txn = {
+      id: reqId,
+      userId: user.id,
+      userPhone: user.phone,
+      userName: user.name,
+      service,
+      operatorCode: op.code,
+      operatorName: op.name,
+      number: String(number).replace(/[<>]/g, '').trim(),
+      customerName: String(customerName || '').replace(/[<>]/g, '').trim(),
+      amount: numAmount,
+      netPaid: netPayable,
+      cashback,
+      adminProfit,
+      status: 'pending',
+      apiRef: null,
+      message: 'प्रक्रियेत आहे...',
+      createdAt: new Date().toISOString(),
+    };
+
+    db().transactions.unshift(txn);
+    save();
+
+    // Execute Recharge via Provider (Demo or Live)
+    const result = await doRecharge(
+      { number: txn.number, apiCode: comm.apiCode || op.code, amount: numAmount, reqId },
+      s
+    );
+
+    txn.status = result.status;
+    txn.apiRef = result.apiRef;
+    txn.message = result.message;
+
+    if (result.status === 'success') {
+      if (cashback > 0) {
+        user.totalCashback = Number(((user.totalCashback || 0) + cashback).toFixed(2));
+      }
+      if (db().apiWalletBalance > 0) {
+        db().apiWalletBalance = Number((db().apiWalletBalance - (numAmount - totalCommission)).toFixed(2));
+      }
+    } else if (result.status === 'failed') {
+      // Auto-refund exact netPayable on immediate failure
+      user.walletBalance = Number((user.walletBalance + netPayable).toFixed(2));
+      txn.cashback = 0;
+      txn.adminProfit = 0;
+      txn.refunded = true;
+    }
+
+    recalculateUserLedger(user);
+    save();
+    return res.json({ success: result.status !== 'failed', transaction: txn, walletBalance: user.walletBalance });
+  } finally {
+    activeUserTxLocks.delete(user.id);
+  }
 });
 
 // Add Money Request (UPI / Demo Instant Add)
@@ -1242,15 +1420,31 @@ app.post('/api/wallet/add-money', requireUser, (req, res) => {
 // ======================== ADMIN API ========================
 
 app.post('/api/admin/login', (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const lockEntry = adminLoginLockMap.get(ip) || { fails: 0, lockedUntil: 0 };
+  if (lockEntry.lockedUntil > now) {
+    const mins = Math.ceil((lockEntry.lockedUntil - now) / 60000);
+    return res.status(429).json({ error: `सलग चुकीच्या प्रयत्नांमुळे खाते ${mins} मिनिटांसाठी लॉक केले आहे.` });
+  }
+
   const { username, password } = req.body;
   const admin = db().settings.admin;
   if (username !== admin.username || !verifyPassword(String(password || ''), admin.passwordHash)) {
+    lockEntry.fails += 1;
+    if (lockEntry.fails >= 5) {
+      lockEntry.lockedUntil = now + 15 * 60 * 1000;
+      lockEntry.fails = 0;
+    }
+    adminLoginLockMap.set(ip, lockEntry);
     return res.status(401).json({ error: 'चुकीचे Username किंवा Password!' });
   }
+
+  adminLoginLockMap.delete(ip);
   const token = newToken();
-  db().adminSessions[token] = { username, loginAt: new Date().toISOString() };
+  db().adminSessions[token] = { username, loginAt: new Date().toISOString(), ip };
   save();
-  res.json({ success: true, token, username });
+  res.json({ success: true, token, username, mustChangePassword: Boolean(admin.mustChangePassword) });
 });
 
 app.get('/api/admin/overview', requireAdmin, async (req, res) => {
@@ -1297,9 +1491,26 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     apiWalletBalance: d.apiWalletBalance || 0,
   };
 
+  const maskedSettings = {
+    ...d.settings,
+    admin: { username: d.settings.admin.username, mustChangePassword: Boolean(d.settings.admin.mustChangePassword) },
+    api: {
+      ...(d.settings.api || {}),
+      apiKey: maskSecret(d.settings.api?.apiKey),
+    },
+    paymentGateway: {
+      ...(d.settings.paymentGateway || {}),
+      merchantKey: maskSecret(d.settings.paymentGateway?.merchantKey),
+    },
+    planApi: {
+      ...(d.settings.planApi || {}),
+      apiKey: maskSecret(d.settings.planApi?.apiKey),
+    },
+  };
+
   res.json({
     stats,
-    settings: { ...d.settings, admin: { username: d.settings.admin.username } },
+    settings: maskedSettings,
     commissions: d.commissions,
     operators: OPERATORS,
     users: d.users,
@@ -1316,12 +1527,26 @@ app.post('/api/admin/settings', requireAdmin, (req, res) => {
 
   if (mode) d.settings.mode = mode;
   if (services) d.settings.services = { ...d.settings.services, ...services };
-  if (api) d.settings.api = { ...d.settings.api, ...api };
-  if (paymentGateway) {
-    d.settings.paymentGateway = { ...(d.settings.paymentGateway || {}), ...paymentGateway };
+  if (api && typeof api === 'object') {
+    const nextApi = { ...api };
+    if (!nextApi.apiKey || String(nextApi.apiKey).startsWith('••••')) {
+      delete nextApi.apiKey;
+    }
+    d.settings.api = { ...d.settings.api, ...nextApi };
   }
-  if (planApi) {
-    d.settings.planApi = { ...(d.settings.planApi || {}), ...planApi };
+  if (paymentGateway && typeof paymentGateway === 'object') {
+    const nextPg = { ...paymentGateway };
+    if (!nextPg.merchantKey || String(nextPg.merchantKey).startsWith('••••')) {
+      delete nextPg.merchantKey;
+    }
+    d.settings.paymentGateway = { ...(d.settings.paymentGateway || {}), ...nextPg };
+  }
+  if (planApi && typeof planApi === 'object') {
+    const nextPlan = { ...planApi };
+    if (!nextPlan.apiKey || String(nextPlan.apiKey).startsWith('••••')) {
+      delete nextPlan.apiKey;
+    }
+    d.settings.planApi = { ...(d.settings.planApi || {}), ...nextPlan };
   }
   if (upiId !== undefined) d.settings.upiId = upiId.trim();
   if (upiName !== undefined) d.settings.upiName = upiName.trim();
@@ -1334,8 +1559,13 @@ app.post('/api/admin/settings', requireAdmin, (req, res) => {
   if (minAddMoney !== undefined) d.settings.minAddMoney = Number(minAddMoney) || 10;
   if (notice !== undefined) d.settings.notice = notice;
   if (apiWalletBalance !== undefined) d.apiWalletBalance = Number(apiWalletBalance) || 0;
-  if (newPassword && String(newPassword).trim().length >= 4) {
-    d.settings.admin.passwordHash = hashPassword(String(newPassword).trim());
+  if (newPassword) {
+    const trimmedPass = String(newPassword).trim();
+    if (trimmedPass.length < 6) {
+      return res.status(400).json({ error: 'नवीन पासवर्ड किमान ६ अक्षरी असणे आवश्यक आहे.' });
+    }
+    d.settings.admin.passwordHash = hashPassword(trimmedPass);
+    d.settings.admin.mustChangePassword = false;
   }
 
   save();
