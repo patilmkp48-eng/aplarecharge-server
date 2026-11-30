@@ -1447,6 +1447,49 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ success: true, token, username, mustChangePassword: Boolean(admin.mustChangePassword) });
 });
 
+function getAdminRecoveryPhone() {
+  return String(process.env.ADMIN_RECOVERY_PHONE || '8446234037').replace(/\D/g, '').slice(-10);
+}
+
+app.post('/api/admin/check-recovery-phone', authStrictLimiter, (req, res) => {
+  const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '').slice(-10);
+  if (cleanPhone.length !== 10 || cleanPhone !== getAdminRecoveryPhone()) {
+    return res.status(403).json({ error: 'हा मोबाईल नंबर अ‍ॅडमिन खात्याशी लिंक नाही!' });
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/forgot-password-otp', authStrictLimiter, async (req, res) => {
+  const { idToken, newPassword } = req.body || {};
+  const verified = await verifyFirebaseIdToken(idToken);
+  if (!verified || verified.phone !== getAdminRecoveryPhone()) {
+    return res.status(401).json({ error: 'अवैध किंवा अनधिकृत मोबाइल OTP टोकन!' });
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!verified.payload?.auth_time || nowSec - Number(verified.payload.auth_time) > 600) {
+    return res.status(401).json({ error: 'OTP टोकन कालबाह्य झाले आहे. कृपया पुन्हा नवीन OTP घ्या.' });
+  }
+  const trimmedPass = String(newPassword || '').trim();
+  if (trimmedPass.length < 6) {
+    return res.status(400).json({ error: 'नवीन पासवर्ड किमान ६ अक्षरी असणे आवश्यक आहे.' });
+  }
+
+  const d = db();
+  if (!d.settings) d.settings = {};
+  if (!d.settings.admin) d.settings.admin = { username: 'admin', passwordHash: '', mustChangePassword: false };
+  d.settings.admin.passwordHash = hashPassword(trimmedPass);
+  d.settings.admin.mustChangePassword = false;
+  d.adminSessions = {};
+  adminLoginLockMap.clear();
+  save();
+
+  res.json({
+    success: true,
+    username: d.settings.admin.username,
+    message: '✅ पासवर्ड यशस्वीरीत्या बदलला आहे! आता नवीन पासवर्डने लॉगिन करा.',
+  });
+});
+
 app.get('/api/admin/overview', requireAdmin, async (req, res) => {
   const d = db();
   if (unifyAccountsByPhone(d)) {

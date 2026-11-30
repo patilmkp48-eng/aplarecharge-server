@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AplaRecharge - Admin Control Panel</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background-color: #0b0f19; color: #f1f5f9; }
     .card { background-color: #151c2c; border: 1px solid #263147; border-radius: 0.85rem; }
@@ -37,14 +39,26 @@
           लॉगिन करा (Login)
         </button>
         <div class="text-center space-y-2">
-          <button type="button" onclick="document.getElementById('forgotPassHelp').classList.toggle('hidden')" class="text-[11px] text-indigo-400 hover:underline font-semibold">
-            🔑 पासवर्ड विसरलात? (Forgot Password)
+          <button type="button" onclick="toggleOtpResetPanel()" class="text-[11px] text-indigo-400 hover:underline font-semibold">
+            🔑 पासवर्ड विसरलात? (Mobile OTP ने बदला)
           </button>
-          <div id="forgotPassHelp" class="hidden text-left p-3 rounded-lg bg-slate-900/90 border border-slate-700 text-[11px] text-slate-300 leading-relaxed">
-            पासवर्ड विसरल्यास तुमचा डेटा न घालवता रिसेट करण्यासाठी:<br/>
-            १) तुमच्या <b>Render Dashboard → Environment</b> मध्ये जा.<br/>
-            २) <b>ADMIN_RESET_PASSWORD</b> नावाने नवीन (किमान ६ अक्षरी) पासवर्ड सेव्ह करा.<br/>
-            ३) सर्व्हर रीस्टार्ट होताच नवीन पासवर्डने लॉगिन करा व नंतर तो Env पर्याय काढून टाका.
+          <div id="forgotPassPanel" class="hidden text-left p-3.5 rounded-lg bg-slate-900/95 border border-indigo-500/40 space-y-3">
+            <p class="text-[11px] text-indigo-300 font-bold">📱 अ‍ॅडमिन मोबाईल OTP द्वारे पासवर्ड बदला</p>
+            <div id="otpStep1" class="space-y-2.5">
+              <input id="resetPhone" type="tel" maxlength="10" placeholder="रजिस्टर्ड १० अंकी मोबाईल नंबर" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs" />
+              <div id="otpRecaptchaBox" class="flex justify-center"></div>
+              <button type="button" id="sendOtpBtn" onclick="sendAdminResetOtp()" class="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+                📲 OTP पाठवा (Send OTP)
+              </button>
+            </div>
+            <div id="otpStep2" class="hidden space-y-2.5">
+              <input id="resetOtpCode" type="tel" maxlength="6" placeholder="६ अंकी SMS OTP टाका" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs tracking-widest font-mono" />
+              <input id="resetNewPass" type="password" placeholder="नवीन पासवर्ड (किमान ६ अक्षरे)" class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white text-xs" />
+              <button type="button" id="confirmOtpBtn" onclick="confirmAdminResetOtp()" class="w-full py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold">
+                ✅ OTP तपासा व पासवर्ड बदला
+              </button>
+            </div>
+            <p id="otpResetMsg" class="text-[11px] hidden"></p>
           </div>
         </div>
         <p class="text-[11px] text-slate-400 text-center">अधिकृत अ‍ॅडमिन लॉगिन आवश्यक आहे</p>
@@ -609,6 +623,114 @@
       } catch (e) {
         errEl.textContent = e.message;
         errEl.classList.remove('hidden');
+      }
+    }
+
+    let fbAuthInitialized = false;
+    let otpConfirmationResult = null;
+    let otpRecaptchaVerifier = null;
+
+    function ensureFirebaseAuth() {
+      if (fbAuthInitialized) return;
+      if (typeof firebase === 'undefined') {
+        throw new Error('Firebase SDK लोड झाले नाही. कृपया इंटरनेट तपासा किंवा पेज रिफ्रेश करा.');
+      }
+      if (!firebase.apps.length) {
+        firebase.initializeApp({
+          apiKey: "AIzaSyB8ifMjpnjv_N66WJvbhgBAZruJK8mGGCM",
+          authDomain: "aplarecharge.firebaseapp.com",
+          projectId: "aplarecharge",
+        });
+      }
+      fbAuthInitialized = true;
+    }
+
+    function showOtpMsg(msg, isError = true) {
+      const el = document.getElementById('otpResetMsg');
+      el.textContent = msg;
+      el.className = 'text-[11px] ' + (isError ? 'text-rose-400' : 'text-emerald-400 font-semibold');
+      el.classList.remove('hidden');
+    }
+
+    function toggleOtpResetPanel() {
+      const panel = document.getElementById('forgotPassPanel');
+      panel.classList.toggle('hidden');
+      document.getElementById('otpResetMsg').classList.add('hidden');
+    }
+
+    async function sendAdminResetOtp() {
+      const phone = document.getElementById('resetPhone').value.replace(/\D/g, '').slice(-10);
+      if (phone.length !== 10) {
+        showOtpMsg('कृपया १० अंकी रजिस्टर्ड अ‍ॅडमिन मोबाईल नंबर टाका.');
+        return;
+      }
+      const btn = document.getElementById('sendOtpBtn');
+      btn.disabled = true;
+      btn.textContent = '⏳ तपासत आहे...';
+      document.getElementById('otpResetMsg').classList.add('hidden');
+      try {
+        await apiCall('/api/admin/check-recovery-phone', 'POST', { phone });
+        ensureFirebaseAuth();
+        if (!otpRecaptchaVerifier) {
+          otpRecaptchaVerifier = new firebase.auth.RecaptchaVerifier('otpRecaptchaBox', {
+            size: 'invisible',
+          });
+        }
+        otpConfirmationResult = await firebase.auth().signInWithPhoneNumber('+91' + phone, otpRecaptchaVerifier);
+        document.getElementById('otpStep1').classList.add('hidden');
+        document.getElementById('otpStep2').classList.remove('hidden');
+        showOtpMsg('📩 तुमचा SMS OTP पाठवला आहे! खाली OTP आणि नवीन पासवर्ड टाका.', false);
+      } catch (e) {
+        const code = String(e?.code || '');
+        if (code === 'auth/unauthorized-domain') {
+          showOtpMsg('⚠️ Firebase Console → Authentication → Settings → Authorized domains मध्ये ' + window.location.hostname + ' अ‍ॅड करा.');
+        } else {
+          showOtpMsg(e.message || 'OTP पाठवण्यात अडचण आली.');
+        }
+        if (otpRecaptchaVerifier) {
+          try { otpRecaptchaVerifier.clear(); } catch (_) {}
+          otpRecaptchaVerifier = null;
+          document.getElementById('otpRecaptchaBox').innerHTML = '';
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '📲 OTP पाठवा (Send OTP)';
+      }
+    }
+
+    async function confirmAdminResetOtp() {
+      const code = document.getElementById('resetOtpCode').value.replace(/\D/g, '');
+      const newPass = document.getElementById('resetNewPass').value.trim();
+      if (code.length !== 6) {
+        showOtpMsg('कृपया ६ अंकी वैध OTP टाका.');
+        return;
+      }
+      if (newPass.length < 6) {
+        showOtpMsg('नवीन पासवर्ड किमान ६ अक्षरी असणे आवश्यक आहे.');
+        return;
+      }
+      if (!otpConfirmationResult) {
+        showOtpMsg('कृपया आधी OTP पाठवा.');
+        return;
+      }
+      const btn = document.getElementById('confirmOtpBtn');
+      btn.disabled = true;
+      btn.textContent = '⏳ पासवर्ड बदलत आहे...';
+      try {
+        const cred = await otpConfirmationResult.confirm(code);
+        const idToken = await cred.user.getIdToken(true);
+        const res = await apiCall('/api/admin/forgot-password-otp', 'POST', { idToken, newPassword: newPass });
+        try { await firebase.auth().signOut(); } catch (_) {}
+        otpConfirmationResult = null;
+        document.getElementById('otpStep2').classList.add('hidden');
+        document.getElementById('otpStep1').classList.remove('hidden');
+        document.getElementById('loginPass').value = '';
+        showOtpMsg(res.message || '✅ पासवर्ड बदलला! आता नवीन पासवर्डने लॉगिन करा.', false);
+      } catch (e) {
+        showOtpMsg(e.message || 'चुकीचा OTP किंवा कालबाह्य OTP.');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '✅ OTP तपासा व पासवर्ड बदला';
       }
     }
 
