@@ -239,8 +239,11 @@ function applyDefaults(target) {
   if (target.settings.services.postpaid === undefined) target.settings.services.postpaid = true;
   if (target.settings.services.broadband === undefined) target.settings.services.broadband = true;
   target.settings.api = { ...fresh.settings.api, ...(target.settings.api || {}) };
+  if (String(target.settings.api.apiKey || '').includes('•')) target.settings.api.apiKey = '';
   target.settings.paymentGateway = { ...fresh.settings.paymentGateway, ...(target.settings.paymentGateway || {}) };
+  if (String(target.settings.paymentGateway.merchantKey || '').includes('•')) target.settings.paymentGateway.merchantKey = '';
   target.settings.planApi = { ...fresh.settings.planApi, ...(target.settings.planApi || {}) };
+  if (String(target.settings.planApi.apiKey || '').includes('•')) target.settings.planApi.apiKey = '';
   target.commissions = { ...fresh.commissions, ...(target.commissions || {}) };
   for (const key of Object.keys(fresh)) {
     if (target[key] === undefined) target[key] = fresh[key];
@@ -270,19 +273,19 @@ export function mergeDatabaseState(incoming) {
     }
     if (incS.api && typeof incS.api === 'object') {
       for (const [k, v] of Object.entries(incS.api)) {
-        if (v !== undefined && v !== '' && v !== '••••••••') data.settings.api[k] = v;
+        if (v !== undefined && v !== '' && !String(v).includes('•')) data.settings.api[k] = v;
       }
       changed = true;
     }
     if (incS.paymentGateway && typeof incS.paymentGateway === 'object') {
       for (const [k, v] of Object.entries(incS.paymentGateway)) {
-        if (v !== undefined && v !== '' && v !== '••••••••') data.settings.paymentGateway[k] = v;
+        if (v !== undefined && v !== '' && !String(v).includes('•')) data.settings.paymentGateway[k] = v;
       }
       changed = true;
     }
     if (incS.planApi && typeof incS.planApi === 'object') {
       for (const [k, v] of Object.entries(incS.planApi)) {
-        if (v !== undefined && v !== '' && v !== '••••••••') data.settings.planApi[k] = v;
+        if (v !== undefined && v !== '' && !String(v).includes('•')) data.settings.planApi[k] = v;
       }
       changed = true;
     }

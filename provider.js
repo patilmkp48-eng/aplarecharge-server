@@ -68,12 +68,17 @@ const PAY2ALL_OPERATOR_MAP = {
 };
 
 async function liveRecharge({ number, apiCode, amount, reqId }, api) {
-  if (!api.rechargeUrl || !api.apiKey) {
-    return { status: 'failed', apiRef: null, message: 'Live API सेट केलेला नाही. Admin Panel मध्ये API Settings भरा.' };
-  }
+  const rawUrl = String(api?.rechargeUrl || '').trim();
+  const envApiKey = String(process.env.PAY2ALL_API_KEY || '').trim();
+  const candidateKey = String(api?.apiKey || '').trim();
+  const rawKey = candidateKey && !candidateKey.includes('•') ? candidateKey : envApiKey;
 
-  const rawUrl = String(api.rechargeUrl).trim();
-  const rawKey = String(api.apiKey).trim();
+  if (!rawUrl || !rawKey) {
+    return { status: 'failed', apiRef: null, message: 'Live API सेट केलेला नाही किंवा API Key रिकामी/मास्क आहे. Admin Panel मध्ये खरी API Key पुन्हा टाकून Save करा.' };
+  }
+  if (/[^\x20-\x7E]/.test(rawKey)) {
+    return { status: 'failed', apiRef: null, message: 'API Key मध्ये अवैध अक्षर आहे (कृपया Admin Panel मधून खरी API Key पुन्हा टाकून Save करा).' };
+  }
 
   // Universal Pay2All v1 POST Adapter (triggered automatically when URL has pay2all.in)
   if (rawUrl.toLowerCase().includes('pay2all.in')) {
@@ -231,10 +236,13 @@ async function liveRecharge({ number, apiCode, amount, reqId }, api) {
 }
 
 export async function fetchProviderWalletBalance(api) {
-  if (!api || !api.rechargeUrl || !api.apiKey) return null;
+  if (!api || !api.rechargeUrl) return null;
   const rawUrl = String(api.rechargeUrl).trim().toLowerCase();
-  const cleanToken = String(api.apiKey).split('|')[0].trim();
-  if (!rawUrl.includes('pay2all.in') || !cleanToken) return null;
+  const envKey = String(process.env.PAY2ALL_API_KEY || '').trim();
+  const candidateKey = String(api.apiKey || '').trim();
+  const effectiveKey = candidateKey && !candidateKey.includes('•') ? candidateKey : envKey;
+  const cleanToken = effectiveKey.split('|')[0].trim();
+  if (!rawUrl.includes('pay2all.in') || !cleanToken || /[^\x20-\x7E]/.test(cleanToken)) return null;
 
   try {
     const controller = new AbortController();

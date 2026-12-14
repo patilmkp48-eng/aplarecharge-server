@@ -725,6 +725,14 @@
         document.getElementById('otpStep2').classList.add('hidden');
         document.getElementById('otpStep1').classList.remove('hidden');
         document.getElementById('loginPass').value = '';
+        if (res.token) {
+          adminToken = res.token;
+          localStorage.setItem('apla_admin_token', adminToken);
+          document.getElementById('loginView').classList.add('hidden');
+          document.getElementById('dashboardView').classList.remove('hidden');
+          loadOverview();
+          return;
+        }
         showOtpMsg(res.message || '✅ पासवर्ड बदलला! आता नवीन पासवर्डने लॉगिन करा.', false);
       } catch (e) {
         showOtpMsg(e.message || 'चुकीचा OTP किंवा कालबाह्य OTP.');
@@ -794,13 +802,24 @@
         for (const r of (existing.addMoneyRequests || [])) if (r && r.id) addMap.set(r.id, r);
         for (const r of (serverState.addMoneyRequests || [])) if (r && r.id) addMap.set(r.id, r);
 
+        const safeSettings = JSON.parse(JSON.stringify(serverState.settings || existing.settings || {}));
+        if (safeSettings.api && String(safeSettings.api.apiKey || '').includes('•')) {
+          delete safeSettings.api.apiKey;
+        }
+        if (safeSettings.paymentGateway && String(safeSettings.paymentGateway.merchantKey || '').includes('•')) {
+          delete safeSettings.paymentGateway.merchantKey;
+        }
+        if (safeSettings.planApi && String(safeSettings.planApi.apiKey || '').includes('•')) {
+          delete safeSettings.planApi.apiKey;
+        }
+
         const merged = {
           updatedAt: new Date().toISOString(),
           users: Array.from(userMap.values()),
           transactions: Array.from(txnMap.values()).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
           addMoneyRequests: Array.from(addMap.values()).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))),
           commissions: serverState.commissions || existing.commissions || {},
-          settings: serverState.settings || existing.settings || {},
+          settings: safeSettings,
         };
         localStorage.setItem(VAULT_KEY, JSON.stringify(merged));
       } catch (_) {}
@@ -1468,23 +1487,26 @@
     }
 
     async function saveAllSettings() {
+      const apiKeyVal = document.getElementById('set_apiKey').value.trim();
+      const pgKeyVal = document.getElementById('set_pgKey').value.trim();
+      const planKeyVal = document.getElementById('set_planKey').value.trim();
       const body = {
         mode: document.getElementById('set_mode').value,
         apiWalletBalance: Number(document.getElementById('set_apiBalance').value),
         api: {
           providerName: document.getElementById('set_providerName').value,
-          apiKey: document.getElementById('set_apiKey').value,
+          ...(apiKeyVal && !apiKeyVal.includes('•') ? { apiKey: apiKeyVal } : {}),
           rechargeUrl: document.getElementById('set_rechargeUrl').value,
         },
         paymentGateway: {
           provider: document.getElementById('set_pgProvider').value,
           mode: document.getElementById('set_pgMode').value,
-          merchantKey: document.getElementById('set_pgKey').value,
+          ...(pgKeyVal && !pgKeyVal.includes('•') ? { merchantKey: pgKeyVal } : {}),
         },
         planApi: {
           mode: document.getElementById('set_planMode').value,
           providerName: document.getElementById('set_planProvider').value,
-          apiKey: document.getElementById('set_planKey').value,
+          ...(planKeyVal && !planKeyVal.includes('•') ? { apiKey: planKeyVal } : {}),
           rOfferUrl: document.getElementById('set_rOfferUrl').value,
         },
         upiId: document.getElementById('set_upiId').value,

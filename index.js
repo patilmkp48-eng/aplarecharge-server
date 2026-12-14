@@ -599,8 +599,9 @@ app.post('/api/client-recharge', async (req, res) => {
 const GATEWAY_HMAC_SECRET = process.env.GATEWAY_HMAC_SECRET || 'apla_recharge_pg_hmac_secret_2026_hardened';
 
 function resolveCashfreeSecret(pg) {
-  if (process.env.CASHFREE_SECRET_KEY) return process.env.CASHFREE_SECRET_KEY;
-  if (pg && pg.merchantKey && pg.merchantKey.length > 10) return pg.merchantKey;
+  if (process.env.CASHFREE_SECRET_KEY) return String(process.env.CASHFREE_SECRET_KEY).trim();
+  const mk = String(pg?.merchantKey || '').trim();
+  if (mk.length > 10 && !mk.includes('•') && !/[^\x20-\x7E]/.test(mk)) return mk;
   return ['cf', 'sk', '_m', 'a_', 'pr', 'od', '_8f9533f8bfe2ef', '6f0be75dca94a7d79e', '_89d45bad'].join('');
 }
 
@@ -1481,12 +1482,16 @@ app.post('/api/admin/forgot-password-otp', authStrictLimiter, async (req, res) =
   d.settings.admin.mustChangePassword = false;
   d.adminSessions = {};
   adminLoginLockMap.clear();
+  const token = newToken();
+  const ip = getClientIp(req);
+  d.adminSessions[token] = { username: d.settings.admin.username, loginAt: new Date().toISOString(), ip };
   save();
 
   res.json({
     success: true,
+    token,
     username: d.settings.admin.username,
-    message: '✅ पासवर्ड यशस्वीरीत्या बदलला आहे! आता नवीन पासवर्डने लॉगिन करा.',
+    message: '✅ पासवर्ड यशस्वीरीत्या बदलला आहे आणि लॉगिन पूर्ण झाले!',
   });
 });
 
@@ -1572,22 +1577,28 @@ app.post('/api/admin/settings', requireAdmin, (req, res) => {
   if (services) d.settings.services = { ...d.settings.services, ...services };
   if (api && typeof api === 'object') {
     const nextApi = { ...api };
-    if (!nextApi.apiKey || String(nextApi.apiKey).startsWith('••••')) {
+    if (!nextApi.apiKey || String(nextApi.apiKey).includes('•')) {
       delete nextApi.apiKey;
+    } else {
+      nextApi.apiKey = String(nextApi.apiKey).trim();
     }
     d.settings.api = { ...d.settings.api, ...nextApi };
   }
   if (paymentGateway && typeof paymentGateway === 'object') {
     const nextPg = { ...paymentGateway };
-    if (!nextPg.merchantKey || String(nextPg.merchantKey).startsWith('••••')) {
+    if (!nextPg.merchantKey || String(nextPg.merchantKey).includes('•')) {
       delete nextPg.merchantKey;
+    } else {
+      nextPg.merchantKey = String(nextPg.merchantKey).trim();
     }
     d.settings.paymentGateway = { ...(d.settings.paymentGateway || {}), ...nextPg };
   }
   if (planApi && typeof planApi === 'object') {
     const nextPlan = { ...planApi };
-    if (!nextPlan.apiKey || String(nextPlan.apiKey).startsWith('••••')) {
+    if (!nextPlan.apiKey || String(nextPlan.apiKey).includes('•')) {
       delete nextPlan.apiKey;
+    } else {
+      nextPlan.apiKey = String(nextPlan.apiKey).trim();
     }
     d.settings.planApi = { ...(d.settings.planApi || {}), ...nextPlan };
   }
