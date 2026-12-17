@@ -304,7 +304,7 @@
               <thead class="text-slate-400 border-b border-slate-800">
                 <tr>
                   <th class="py-2">ग्राहकाचे नाव / ID</th>
-                  <th class="py-2">मोबाईल नंबर</th>
+                  <th class="py-2">मोबाईल नंबर व नोंदणी</th>
                   <th class="py-2">चालू वॉलेट बॅलन्स</th>
                   <th class="py-2">एकूण Add Money (जमा)</th>
                   <th class="py-2">एकूण रिचार्ज खर्च</th>
@@ -1190,9 +1190,10 @@
         : '<span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-xs font-bold">🟢 Active</span>';
 
       document.getElementById('ud_actionBtns').innerHTML = u.id !== 'USR' ? `
-        <button onclick="walletAdjust('${u.id}','credit')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">+ पैसे जोडा</button>
-        <button onclick="walletAdjust('${u.id}','debit')" class="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold">- वजा करा</button>
-        <button onclick="toggleBlockUser('${u.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">${u.blocked ? 'Unblock करा' : 'Block करा'}</button>
+        <button onclick="openUserWhatsApp('${escJs(u.phone)}','${escJs(u.name)}')" class="px-2.5 py-1.5 rounded-lg bg-green-600 hover:bg-green-500 text-white text-xs font-bold">💬 WhatsApp</button>
+        <button onclick="walletAdjust('${escJs(u.id)}','credit')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">+ पैसे जोडा</button>
+        <button onclick="walletAdjust('${escJs(u.id)}','debit')" class="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold">- वजा करा</button>
+        <button onclick="toggleBlockUser('${escJs(u.id)}')" class="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold">${u.blocked ? 'Unblock करा' : 'Block करा'}</button>
       ` : '';
 
       document.getElementById('ud_wallet').textContent = '₹' + Number(u.walletBalance || 0).toFixed(2);
@@ -1329,7 +1330,10 @@
               </div>
             </div>
           </td>
-          <td class="py-2.5 font-mono text-indigo-300 font-bold">${esc(u.phone)}</td>
+          <td class="py-2.5">
+            <div class="font-mono text-indigo-300 font-bold">${esc(u.phone)}</div>
+            <div class="text-[10px] text-slate-400">${u.createdAt ? 'नोंदणी: ' + new Date(u.createdAt).toLocaleString('mr-IN') : ''}</div>
+          </td>
           <td class="py-2.5 font-extrabold text-emerald-400 text-sm">₹${Number(u.walletBalance || 0).toFixed(2)}</td>
           <td class="py-2.5">
             <div class="font-bold text-white">₹${uTotalAdd.toFixed(2)}</div>
@@ -1345,6 +1349,7 @@
           </td>
           <td class="py-2.5">${u.blocked ? '<span class="text-rose-400 font-bold">Blocked</span>' : '<span class="text-emerald-400 font-bold">Active</span>'}</td>
           <td class="py-2.5 space-x-1">
+            <button onclick="openUserWhatsApp('${escJs(u.phone)}','${escJs(u.name)}')" class="px-2 py-1 rounded bg-green-600 hover:bg-green-500 text-white font-bold">💬 WhatsApp</button>
             <button onclick="openUserDetail('${escJs(u.phone)}')" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold">📒 संपूर्ण खाते पहा</button>
             <button onclick="walletAdjust('${escJs(u.id)}','credit')" class="px-2 py-1 rounded bg-emerald-600/30 text-emerald-300 font-bold">+ जोडा</button>
             <button onclick="walletAdjust('${escJs(u.id)}','debit')" class="px-2 py-1 rounded bg-amber-600/30 text-amber-300 font-bold">- वजा</button>
@@ -1462,6 +1467,14 @@
       } catch (e) {
         alert('त्रुटी: ' + (e.message || e));
       }
+    }
+
+    function openUserWhatsApp(phone, name) {
+      const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+      if (cleanPhone.length !== 10) return;
+      const safeName = String(name || 'ग्राहक').trim();
+      const msg = `नमस्कार ${safeName} जी, AplaRecharge ॲपवर आपले स्वागत आहे! आपल्याला सर्व रिचार्जवर झटपट कॅशबॅक व सुरक्षित सेवेची माहिती किंवा मदत हवी असल्यास येथे मेसेज करा.`;
+      window.open(`https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener');
     }
 
     async function toggleBlockUser(userId) {
